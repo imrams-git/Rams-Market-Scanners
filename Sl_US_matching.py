@@ -106,7 +106,7 @@ WHAT CHANGED FROM THE PREVIOUS VERSION
     name repeated across time frames. Now, after the scan:
       - hard gates on every row: price >= MIN_PRICE ($5), 20d dollar volume >=
         MIN_DOLLAR_VOL ($20M), 0 < PE <= MAX_PE (60), no earnings inside
-        MIN_DAYS_EARN (5) days, RVOL_D >= MIN_RVOL_D (0.5), and the target no
+        MIN_DAYS_EARN (5) days, RVOL_3D >= MIN_RVOL_D (0.5), and the target no
         further than MAX_TARGET_ATR (4) x that time frame's ATR;
       - one row per symbol per direction, chosen by most time frames agreeing,
         then nearest level, then oldest unbroken level;
@@ -150,7 +150,15 @@ WHAT CHANGED FROM THE PREVIOUS VERSION
     containers). In a browser the same text drives st.progress, with one bar for
     the whole run so it never resets to zero between phases. Fundamentals are
     counted from the worker threads but only printed to the terminal -- Streamlit
-    elements are not thread-safe."""
+    elements are not thread-safe.
+19. THREE TARGETS.  Each row now carries Tgt1 / Tgt2 / Tgt3. Tgt1 is the
+    imbalance level the trade is built on (unchanged). Tgt2 and Tgt3 are the
+    next untouched swing pivots in the direction of travel -- resistance above
+    for longs, support below for shorts -- taken from a +/-3 bar pivot scan of
+    the same timeframe, so a target two rungs up is still reported when it is
+    beyond the ATR cap. n/a means the chart has no further unbroken pivot.
+    The terminal table now pads Symbol to a fixed 15 characters so every column
+    lines up regardless of ticker length."""
 
 import yfinance as yf
 import pandas as pd
@@ -398,6 +406,7 @@ class VolumeAlertChecker:
         self._last_error = None
         self._funnel = Counter()
         self._rsi_cache = {}
+        self._weekly_cache = {}
         self._run_notes = []
         self.market_context = []
         self._st_bar = None
@@ -775,6 +784,11 @@ class VolumeAlertChecker:
                     volume.iloc[-1], avg_vol.iloc[-1], last_date),
                 "rvol_d_1": _ratio(-2),
                 "rvol_d_2": _ratio(-3),
+                "rvol_d_3": _ratio(-4),
+                # Mean RVOL over the last 3 COMPLETED sessions. Today's partial
+                # session is excluded on purpose: comparing an hour of volume to
+                # a full-day average makes every name look dead early in the day.
+                "rvol_3d": self._median_rvol(_ratio(-2), _ratio(-3), _ratio(-4)),
                 "is_coiled": self.is_coiled_squeeze(df_d),
             }
         except Exception:
@@ -900,6 +914,60 @@ class VolumeAlertChecker:
     def _count(self, tf_name, stage, n=1):
         self._funnel[f"{tf_name}|{stage}"] += n
 
+    @staticmethod
+    def _median_rvol(*vals):
+        """Median RVOL over completed sessions, ignoring missing ones.
+
+        Median rather than mean on purpose: one block-trade or index-rebalance
+        day should not make a quiet stock look active.
+        """
+        good = [float(v) for v in vals if np.isfinite(v) and v > 0]
+        return float(np.median(good)) if good else float("nan")
+
+    def _weekly_levels(self, daily_data, symbol):
+        """Next unbroken WEEKLY pivots for a symbol, cached per run.
+
+        Resampled from the daily frame already in memory, so this costs no
+        extra Yahoo requests. The scanner only ever traded levels found on
+        30m/1Hr/4Hr/1d; a weekly level is a much bigger resistance and was
+        invisible to it.
+        """
+        if not WEEKLY_LEVELS:
+            return {"highs": [], "lows": []}
+        if symbol in self._weekly_cache:
+            return self._weekly_cache[symbol]
+        out = {"highs": [], "lows": []}
+        try:
+            if isinstance(daily_data.columns, pd.MultiIndex):
+                if symbol not in daily_data.columns.levels[0]:
+                    self._weekly_cache[symbol] = out
+                    return out
+                d = daily_data[symbol].dropna(how="all")
+            else:
+                d = daily_data
+            if len(d) >= 60:
+                w = d.resample("W-FRI").agg({"High": "max", "Low": "min"}).dropna()
+                if len(w) >= 8:
+                    fmax = w["High"][::-1].cummax()[::-1].shift(-1)
+                    fmin = w["Low"][::-1].cummin()[::-1].shift(-1)
+                    piv = 2
+                    hi = w["High"].values.astype(float)
+                    lo = w["Low"].values.astype(float)
+                    n = len(w)
+                    hs, ls = set(), set()
+                    for i in range(n):
+                        a, b = max(0, i - piv), min(n, i + piv + 1)
+                        lab = w.index[i]
+                        if hi[i] >= hi[a:b].max() and not (fmax.loc[lab] > hi[i]):
+                            hs.add(round(float(hi[i]), 2))
+                        if lo[i] <= lo[a:b].min() and not (fmin.loc[lab] < lo[i]):
+                            ls.add(round(float(lo[i]), 2))
+                    out = {"highs": sorted(hs), "lows": sorted(ls, reverse=True)}
+        except Exception:
+            pass
+        self._weekly_cache[symbol] = out
+        return out
+
     def analyze_symbol(self, intraday_data: pd.DataFrame, daily_data: pd.DataFrame,
                        symbol: str, n_bars: int, tf_name: str = None):
         if isinstance(intraday_data.columns, pd.MultiIndex):
@@ -952,6 +1020,25 @@ class VolumeAlertChecker:
         future_min = df['Low'][::-1].cummin()[::-1].shift(-1)
 
         min_dist = self.min_distance_by_tf.get(tf_name, self.min_distance_pct)
+
+        # ---- Tgt2 / Tgt3 ladder: unbroken swing pivots on this timeframe.
+        # Tgt1 is the imbalance level the trade is built on; the next two rungs
+        # are the following untouched pivots in the direction of travel, which
+        # is what a trader means by "next resistance / next support".
+        _piv = 3
+        _hi = df["High"].values.astype(float)
+        _lo = df["Low"].values.astype(float)
+        _n = len(df)
+        _unbrk_highs, _unbrk_lows = set(), set()
+        for _i in range(_n):
+            _a, _b = max(0, _i - _piv), min(_n, _i + _piv + 1)
+            _lab = df.index[_i]
+            if _hi[_i] >= _hi[_a:_b].max() and not (future_max.loc[_lab] > _hi[_i]):
+                _unbrk_highs.add(round(float(_hi[_i]), 2))
+            if _lo[_i] <= _lo[_a:_b].min() and not (future_min.loc[_lab] < _lo[_i]):
+                _unbrk_lows.add(round(float(_lo[_i]), 2))
+        ladder = {"ImbHigh": sorted(_unbrk_highs),
+                  "ImbLow": sorted(_unbrk_lows, reverse=True)}
 
         recent_bars = df.iloc[-n_bars:]
         high_vol_indices = recent_bars[recent_bars["RVOL_H"] > self.high_volume_threshold].index
@@ -1013,6 +1100,15 @@ class VolumeAlertChecker:
             self._count(tf_name, "kept")
 
             bars_ago = len(df) - df.index.get_loc(i) - 1
+            _wl = self._weekly_levels(daily_data, symbol)
+            if color == "ImbHigh":
+                _up = [x for x in _wl["highs"] if x > cmp_price]
+                wk1 = _up[0] if len(_up) > 0 else np.nan
+                wk2 = _up[1] if len(_up) > 1 else np.nan
+            else:
+                _dn = [x for x in _wl["lows"] if x < cmp_price]
+                wk1 = _dn[0] if len(_dn) > 0 else np.nan
+                wk2 = _dn[1] if len(_dn) > 1 else np.nan
             atr_pct = (current_atr / cmp_price) * 100.0
             mtf = self._mtf_rsi(symbol, self._hourly_frame, daily_data)
             valid_levels.append([
@@ -1020,8 +1116,23 @@ class VolumeAlertChecker:
                 round(pct_diff, 2), round(atr_pct, 2), int(bars_ago),
                 round(current_rsi, 2),
                 round(mtf["RSI_H"], 2), round(mtf["RSI_D"], 2), round(mtf["RSI_W"], 2),
-                round(current_rvol_h, 2), round(ctx["rvol_today"], 2), is_coiled
+                round(current_rvol_h, 2), round(ctx["rvol_today"], 2),
+                round(ctx.get("rvol_3d", np.nan), 2), is_coiled,
+                wk1, wk2
             ])
+
+        # ---- Tgt2 / Tgt3: the next unmitigated levels beyond this one, in the
+        # direction of travel (up through resistance for longs, down through
+        # support for shorts). Computed from every unbroken level on this
+        # timeframe, not just the ones that passed the distance filters, so a
+        # target two rungs up is still reported when it is far away.
+        for entry in valid_levels:
+            _color, _lv = entry[1], entry[3]
+            _seq = ladder.get(_color, [])
+            _later = [_x for _x in _seq
+                      if (_x > _lv if _color == "ImbHigh" else _x < _lv)]
+            entry.extend([round(_later[0], 2) if len(_later) > 0 else np.nan,
+                          round(_later[1], 2) if len(_later) > 1 else np.nan])
         return valid_levels
 
     # ----------------------------------------------------------- fundamentals
@@ -1083,6 +1194,15 @@ class VolumeAlertChecker:
         return df
 
     # ---------------------------------------------------------------- tiers
+    @staticmethod
+    def _lvl(v) -> str:
+        """Price for a target column, or n/a when no further level exists."""
+        try:
+            f = float(v)
+            return f"{f:.2f}" if np.isfinite(f) else "n/a"
+        except (TypeError, ValueError):
+            return "n/a"
+
     @staticmethod
     def _yn(value) -> str:
         try:
@@ -1351,7 +1471,7 @@ class VolumeAlertChecker:
             empty = pd.DataFrame(columns=["Symbol", "TF", "Imb", "CMP", "Unbrk",
                                           "%Diff", "ATR%", "Ago", "RSI",
                                           "RSI_H", "RSI_D", "RSI_W", "RVOL_H",
-                                          "RVOL_D", "Is_Coiled", "Tier", "PE",
+                                          "RVOL_D", "RVOL_3D", "Is_Coiled", "Wk1", "Wk2", "Tgt2", "Tgt3", "Tier", "PE",
                                           "Days2Earn", "Sector", "Status"])
             packet = self.write_ai_packet(empty, empty, empty, Counter(),
                                           output_dir, timestamp_str)
@@ -1370,7 +1490,8 @@ class VolumeAlertChecker:
         df = pd.DataFrame(rows, columns=["Symbol", "TF", "Imb", "CMP", "Unbrk",
                                          "%Diff", "ATR%", "Ago", "RSI",
                                          "RSI_H", "RSI_D", "RSI_W",
-                                         "RVOL_H", "RVOL_D", "Is_Coiled"])
+                                         "RVOL_H", "RVOL_D", "RVOL_3D", "Is_Coiled",
+                                         "Wk1", "Wk2", "Tgt2", "Tgt3"])
         df = df.drop_duplicates()
         # Fundamentals must land before tiering (tiers use the earnings window)
         df = self.add_fundamentals(df)
@@ -1435,10 +1556,11 @@ class VolumeAlertChecker:
         if frame is None or frame.empty:
             return "_none_"
         cols = [("Symbol", "Symbol"), ("Sector", "Sector"), ("TF", "TF"),
-                ("CMP", "CMP"), ("Unbrk", "Target"), ("%Diff", "%Diff"),
+                ("CMP", "CMP"), ("Unbrk", "Tgt1"), ("Tgt2", "Tgt2"), ("Tgt3", "Tgt3"),
+                ("Wk1", "Wk1"), ("Wk2", "Wk2"), ("%Diff", "%Diff"),
                 ("ATRx", "ATRx"), ("Ago", "Ago"), ("RSI", "RSI"),
                 ("RSI_H", "RSI-H"), ("RSI_D", "RSI-D"), ("RSI_W", "RSI-W"),
-                ("RVOL_D", "RVOL_D"), ("Confl", "Confl"), ("PE", "PE"),
+                ("RVOL_D", "RVOL_D"), ("RVOL_3D", "RVOL_3D"), ("Confl", "Confl"), ("PE", "PE"),
                 ("Days2Earn", "D2Earn"), ("Pct50", "%vs50DMA"),
                 ("Slope50", "50DMA slope%"), ("Is_Coiled", "Coiled")]
         head = "| " + " | ".join(h for _, h in cols) + " |"
@@ -1458,7 +1580,9 @@ class VolumeAlertChecker:
                     cells.append(VolumeAlertChecker._yn(r.get(key)))
                 elif key in ("RSI", "RSI_H", "RSI_D", "RSI_W"):
                     cells.append(VolumeAlertChecker._fmt(r.get(key)))
-                elif key in ("%Diff", "CMP", "Unbrk", "RVOL_D", "Pct50", "Slope50"):
+                elif key in ("Tgt2", "Tgt3", "Wk1", "Wk2"):
+                    cells.append(VolumeAlertChecker._lvl(r.get(key)))
+                elif key in ("%Diff", "CMP", "Unbrk", "RVOL_D", "RVOL_3D", "Pct50", "Slope50"):
                     try:
                         cells.append(f"{float(r[key]):.2f}")
                     except (TypeError, ValueError):
@@ -1512,6 +1636,21 @@ class VolumeAlertChecker:
         A(note_s)
         A(self._packet_table(shorts_t))
         A("")
+        # ---- sector concentration: three names in one sector is one bet
+        _frames = [("LONGS", longs_t), ("SHORTS", shorts_t)]
+        if any(f is not None and not f.empty for _, f in _frames):
+            A("## Sector concentration")
+            A("")
+            for _label, _f in _frames:
+                if _f is None or _f.empty or "Sector" not in _f.columns:
+                    continue
+                _vc = _f["Sector"].fillna("N/A").value_counts()
+                A(f"- **{_label}:** " + ", ".join(f"{k} {v}" for k, v in _vc.items()))
+                _crowded = [k for k, v in _vc.items() if v >= 3 and k not in ("N/A", "nan")]
+                if _crowded:
+                    A(f"  **Crowded:** {', '.join(_crowded)} - these are one sector "
+                      f"bet, not separate ideas. Pick the best one.")
+            A("")
         if exclusions:
             A("## Rows removed by the quality gates")
             A("")
@@ -1523,8 +1662,18 @@ class VolumeAlertChecker:
         A("- **Confl** - number of time frames agreeing on the same direction (higher is stronger)")
         A("- **ATRx** - distance to target divided by that time frame's ATR "
           "(lower = closer, more likely to be reached soon)")
+        A("- **Tgt1 / Tgt2 / Tgt3** - the nearest unmitigated level in the trade's "
+          "direction, then the next two beyond it (n/a when the chart has no further "
+          "unbroken level on that timeframe)")
+        A("- **Wk1 / Wk2** - the next unbroken WEEKLY pivots in the trade's "
+          "direction (resampled from the daily data, no extra requests). A weekly "
+          "level is stronger resistance than an intraday one.")
         A("- **Ago** - bars since the unmitigated level formed; price has not traded through it since")
-        A("- **RVOL_D** - today's daily volume vs its 20-day average")
+        A("- **RVOL_D** - today's volume vs its 20-day average. Biased low early in "
+          "the session, because only part of the day has traded.")
+        A("- **RVOL_3D** - mean volume over the last 3 COMPLETED sessions vs the 20-day "
+          "average. This is the number the quality gate uses, because it has no "
+          "part-of-day bias.")
         A("- **Pct50 / 50DMA slope%** - distance from the 50-day average, and that average's slope over 20 sessions")
         A("- **D2Earn** - days to earnings; negative means earnings already passed")
         A("- **RSI-H / RSI-D / RSI-W** - RSI(14) on the hourly, daily and weekly charts "
@@ -1533,9 +1682,15 @@ class VolumeAlertChecker:
         A("")
         A("## What I want back")
         A("")
-        A("Recommend the **top 5 buys** from the LONG table above. For each: one line on why it")
-        A("is the best of the set, the level to watch, and the main risk. Do not pick two names")
-        A("from the same sector. If fewer than five are worth taking, say so and explain why.")
+        A("Read the market context first, then say what is actually worth doing - long,")
+        A("short, or nothing. There is no target number of picks; zero is a valid answer.")
+        A("")
+        A("- Rank the LONG table when the index trend is up; the SHORT table when it is down.")
+        A("- For each pick: the level to watch, one line of thesis, and the main risk.")
+        A("- You may take two names from one sector, but say so and treat them as a single")
+        A("  bet rather than two independent ideas. Correlation is what matters, not the label.")
+        A("- If nothing qualifies, say so plainly and explain why.")
+        A("")
         A("This is a screen, not investment advice.")
         A("")
         try:
@@ -1613,7 +1768,7 @@ class VolumeAlertChecker:
             days = self._num(r.get("Days2Earn"))
             atr_pct = self._num(r.get("ATR%"))
             pct = self._num(r.get("%Diff"))
-            rvol_d = self._num(r.get("RVOL_D"))
+            rvol_d = self._num(r.get("RVOL_3D"))
 
             reason = ""
             if not np.isfinite(price) or price < self.min_price:
@@ -1625,7 +1780,7 @@ class VolumeAlertChecker:
             elif np.isfinite(days) and 0 <= days <= self.min_days_to_earnings:
                 reason = f"earnings within {self.min_days_to_earnings:g} days"
             elif not np.isfinite(rvol_d) or rvol_d < self.min_rvol_d:
-                reason = f"RVOL_D below {self.min_rvol_d:g}"
+                reason = f"RVOL_3D below {self.min_rvol_d:g}"
             elif np.isfinite(atr_pct) and atr_pct > 0 and pct > self.max_target_atr * atr_pct:
                 reason = f"target beyond {self.max_target_atr:g} x ATR"
             status.append(reason)
@@ -1687,24 +1842,25 @@ class VolumeAlertChecker:
             print(f"\n{title}\n  (nothing passed the quality gates)")
             return
         print(f"\n{title}")
-        header = (f"{'#':>3} {'Symbol':<7} {'TF':<4} {'CMP':>9} {'Target':>9} "
-                  f"{'%Diff':>6} {'ATRx':>5} {'Ago':>4} {'RSI':>5} "
-                  f"{'RSI-H':>5} {'RSI-D':>5} {'RSI-W':>5} {'RV(D)':>6} "
-                  f"{'Coil':>4} {'Cf':>3} {'PE':>7} {'D2Ern':>6}")
+        header = (f"{'#':>3} {'Symbol':<15} {'TF':<4} {'CMP':>9} {'Tgt1':>9} "
+                  f"{'Tgt2':>9} {'Tgt3':>9} {'%Diff':>6} {'Ago':>4} "
+                  f"{'RSI-H':>5} {'RSI-D':>5} {'RSI-W':>5} "
+                  f"{'RV(D)':>6} {'RV3D':>6} {'Coil':>4} {'Cf':>3} {'PE':>7} {'D2Ern':>6}")
         print(header)
         print("-" * len(header))
         for n, (_, r) in enumerate(frame.iterrows(), start=1):
-            atr_pct = self._num(r.get("ATR%"))
-            atrx = (self._num(r.get("%Diff")) / atr_pct) if atr_pct else float("nan")
-            print(color + f"{n:>3} {r['Symbol']:<7} {r['TF']:<4} {r['CMP']:>9.2f} "
-                          f"{r['Unbrk']:>9.2f} {r['%Diff']:>6.2f} {atrx:>5.1f} "
-                          f"{int(r['Ago']):>4} {r['RSI']:>5.1f} "
+            print(color + f"{n:>3} {str(r['Symbol'])[:15]:<15} {r['TF']:<4} "
+                          f"{r['CMP']:>9.2f} {r['Unbrk']:>9.2f} "
+                          f"{self._lvl(r.get('Tgt2')):>9} {self._lvl(r.get('Tgt3')):>9} "
+                          f"{r['%Diff']:>6.2f} "
+                          f"{int(r['Ago']):>4} "
                           f"{self._fmt(r.get('RSI_H')):>5} {self._fmt(r.get('RSI_D')):>5} "
                           f"{self._fmt(r.get('RSI_W')):>5} {r['RVOL_D']:>6.1f} "
+                          f"{self._num(r.get('RVOL_3D')):>6.1f} "
                           f"{self._yn(r.get('Is_Coiled')):>4} {int(r['Confl']):>3} "
                           f"{str(r['PE']):>7} {str(r['Days2Earn']):>6}" + RESET)
-        print("  Cf = time frames agreeing; ATRx = distance to target in ATRs; "
-              "RSI-H/D/W = hourly, daily, weekly RSI")
+        print("  Cf = time frames agreeing; RSI-H/D/W = hourly, daily, weekly RSI; "
+              "RV(D) = today's volume vs 20d average; RV3D = median of last 3 sessions")
 
 # ==================================================
 def _read_text(path):
@@ -1790,8 +1946,13 @@ def _render_app(checker, symbols):
 
 
 # ==================================================
-def main():
-    symbols = [
+# Weekly pivot levels (Wk1/Wk2). Set WEEKLY_LEVELS=0 to skip them: the
+# resampling costs CPU, so this is the switch to pull if a run is tight.
+WEEKLY_LEVELS = os.environ.get("WEEKLY_LEVELS", "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+
+# The scan universe, at module level so a scheduler can slice it.
+SYMBOLS = [
         "A", "AAL", "AAP", "AAPL", "ABBV", "ABNB", "ABT", "ACI", "ACN", "ADBE", "ADI", "ADM", "ADP", "ADSK", "AEE",
         "AEP", "AFL", "AFRM", "AGIO", "AIG", "AIZ", "AJG", "AKAM", "ALAB", "ALB", "ALGN", "ALK", "ALL", "ALLE", "ALLY",
         "ALNY", "AMAT", "AMC", "AMD", "AME", "AMGN", "AMN", "AMP", "AMT", "AMZN", "ANET", "AON", "AOS", "APA", "APD",
@@ -1829,7 +1990,10 @@ def main():
         "WAT", "WBA", "WBD", "WDAY", "WDC", "WEC", "WELL", "WFC", "WH", "WHR", "WM", "WMB", "WMT", "WPC", "WRB",
         "WST", "WTW", "WY", "WYNN", "X", "XEL", "XOM", "XRAY", "XRX", "XYL", "YUM", "ZBH", "ZBRA", "ZION", "ZM",
         "ZS", "ZTS", "SPCX"
-    ]
+]
+
+def main():
+    symbols = SYMBOLS
 
     checker = VolumeAlertChecker()
 
