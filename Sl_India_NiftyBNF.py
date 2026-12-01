@@ -57,6 +57,7 @@ Dhan).  Nothing here is investment advice.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import time as _time
@@ -71,6 +72,7 @@ MARKET_OPEN = (9, 15)
 NO_ENTRY_BEFORE = (9, 45)      # let the opening auction noise settle
 NO_ENTRY_AFTER = (14, 45)      # leave time for the target to be reached
 SQUARE_OFF = (15, 15)          # MIS positions get auto-squared ~15:20 with penalty
+SESSION_END = (15, 15)
 
 GREEN, RED, YELLOW, DIM, BOLD = "32", "31", "33", "2", "1"
 COLOUR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -79,6 +81,7 @@ COLOUR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 def colour(text: str, code: str) -> str:
     """ANSI colour, silently dropped when the output is piped or NO_COLOR is set."""
     return f"\033[{code}m{text}\033[0m" if COLOUR else text
+
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,14 @@ DEFAULTS = dict(
                          # at 24,600, plus ~1-2 pts slippage each side
     atr_floor_pct=0.04,  # skip dead sessions: 15m ATR below 0.04% of price
     adx_floor=18.0,      # below this the market is usually chop
+    # --- levels ------------------------------------------------------------
+    level_gap_atr=0.15,  # two levels closer than this are treated as one
+    stop_clear_atr=0.25, # a stop within this of a level is parked ON it
+    stop_buffer_atr=0.15,# push the stop this far past that level
+    max_stop_atr=2.5,    # refuse if clearing the level makes the stop wider
+    # --- time --------------------------------------------------------------
+    max_sigma=2.0,       # refuse if the target needs more than this many sigma
+                         # of travel in the bars that are left
 )
 
 
@@ -207,6 +218,42 @@ def floor_pivots(high: float, low: float, close: float) -> dict[str, float]:
     )
 
 
+def obstacles_ahead(price: float, direction: int, levels: dict[str, float],
+                    atr: float, gap_atr: float) -> list[tuple[str, float]]:
+    """Every level the trade has to get through, nearest first.
+
+    Floor pivots alone are not enough - yesterday's high/low and VWAP are levels
+    too, and a target that ignores them is not a target, it is a wish.
+    """
+    ahead = [(k, v) for k, v in levels.items()
+             if (v > price if direction > 0 else v < price)]
+    ahead.sort(key=lambda kv: abs(kv[1] - price))
+    out: list[tuple[str, float]] = []
+    for name, level in ahead:
+        if out and abs(level - out[-1][1]) <= gap_atr * atr:
+            continue                                    # same level, different name
+        out.append((name, level))
+    return out
+
+
+def clear_stop(stop: float, direction: int, atr: float, levels: dict[str, float],
+               cfg: dict) -> tuple[float, str]:
+    """A stop parked on a level gets swept by the test of that level."""
+    for name, level in levels.items():
+        if abs(stop - level) <= cfg["stop_clear_atr"] * atr:
+            moved = (level - cfg["stop_buffer_atr"] * atr if direction > 0
+                     else level + cfg["stop_buffer_atr"] * atr)
+            return moved, name
+    return stop, ""
+
+
+def bars_remaining(now: pd.Timestamp) -> int:
+    """Closed 15m bars left between now and the square-off."""
+    end = now.normalize() + pd.Timedelta(hours=SESSION_END[0], minutes=SESSION_END[1])
+    minutes = (end - now).total_seconds() / 60.0
+    return max(0, int(minutes // 15))
+
+
 # --------------------------------------------------------------------------- #
 # scoring
 # --------------------------------------------------------------------------- #
@@ -236,57 +283,65 @@ def score_votes(l15: pd.Series, l1h: pd.Series, tol: float) -> list[tuple[str, i
 # setup
 # --------------------------------------------------------------------------- #
 def build_setup(price: float, atr: float, session_low: float, session_high: float,
-                pivots: dict[str, float], direction: int, cfg: dict) -> tuple[dict | None, str]:
-    """Entry, stop and target all measured from the SAME price - the live one."""
+                pivots: dict[str, float], direction: int, cfg: dict,
+                extra_levels: dict[str, float] | None = None) -> tuple[dict | None, str]:
+    """Entry, stop and target from the same price, with the levels respected.
+
+    The target is the FIRST level overhead, never a far pivot chosen because it
+    happens to pay better.  The stop is pushed clear of any level it lands on.
+    """
+    levels = dict(pivots)
+    levels.update(extra_levels or {})
     atr_stop = cfg["atr_mult"] * atr
     note = ""
+
     if direction > 0:
         structural = session_low - 0.1 * atr
         dist = price - structural
-        # use the structure only when it sits a sane distance away
-        if atr_stop <= dist <= 2.5 * atr:
+        if atr_stop <= dist <= cfg["max_stop_atr"] * atr:
             stop = structural
         else:
             stop = price - atr_stop
-            if dist > 2.5 * atr:
+            if dist > cfg["max_stop_atr"] * atr:
                 note = (f"session low {session_low:,.0f} is {dist / atr:.1f} ATR away - "
                         f"a stop under it is too wide for a 15m trade")
-        risk = price - stop
-        candidates = sorted(t for k, t in pivots.items() if k.startswith("R") and t > price)
     else:
         structural = session_high + 0.1 * atr
         dist = structural - price
-        if atr_stop <= dist <= 2.5 * atr:
+        if atr_stop <= dist <= cfg["max_stop_atr"] * atr:
             stop = structural
         else:
             stop = price + atr_stop
-            if dist > 2.5 * atr:
+            if dist > cfg["max_stop_atr"] * atr:
                 note = (f"session high {session_high:,.0f} is {dist / atr:.1f} ATR away - "
                         f"a stop above it is too wide for a 15m trade")
-        risk = stop - price
-        candidates = sorted((t for k, t in pivots.items() if k.startswith("S") and t < price),
-                            reverse=True)
 
+    stop, nudged = clear_stop(stop, direction, atr, levels, cfg)
+    risk = abs(price - stop)
     if risk <= 0:
         return None, "stop distance is zero"
+    if risk > cfg["max_stop_atr"] * atr:
+        return None, (f"clearing {nudged} pushes the stop {risk / atr:.1f} ATR away - "
+                      f"too wide for a 15m trade")
 
-    cost = cfg["cost_points"]
-    target, source = None, "pivot"
-    for cand in candidates:
-        if (abs(cand - price) - cost) / (risk + cost) >= cfg["min_rr"]:
-            target, source = cand, "pivot"
-            break
-    if target is None:
+    ahead = obstacles_ahead(price, direction, levels, atr, cfg["level_gap_atr"])
+    if ahead:
+        target_name, target = ahead[0]
+        source = "first level"
+    else:
+        target_name = "2R"
         target = price + 2 * risk if direction > 0 else price - 2 * risk
-        source = "fallback 2R (no pivot gave the required R:R)"
+        source = "2R (no level overhead)"
 
     reward = abs(target - price)
     return dict(
-        direction=direction, entry=price, stop=stop, target=target, target_source=source,
+        direction=direction, entry=price, stop=stop, target=target,
+        target_name=target_name, target_source=source,
         risk=risk, reward=reward,
         gross_rr=reward / risk,
-        net_rr=(reward - cost) / (risk + cost),
-        cost=cost, note=note,
+        net_rr=(reward - cfg["cost_points"]) / (risk + cfg["cost_points"]),
+        cost=cfg["cost_points"], note=note, stop_nudge=nudged,
+        obstacles=ahead,
     ), note
 
 
@@ -314,6 +369,7 @@ class Evaluation:
     vwap: float
     sma20: float
     atr: float
+    atr_avg20: float
     adx: float
     bb_up: float
     bb_dn: float
@@ -340,10 +396,9 @@ class Evaluation:
     risk_rs: float = 0.0
     per_lot: float = 0.0
     needed: float = 0.0
-    first_level: float | None = None
-    first_key: str = ""
-    first_pts: float = 0.0
-    target_key: str = ""
+    bars_left: int = 0
+    sigma_mult: float = 0.0
+    next_level: tuple | None = None
     risk_pct: float = 0.0
 
     chart: pd.DataFrame | None = None
@@ -402,16 +457,16 @@ def evaluate(inst: Instrument, cfg: dict, force: bool = False,
         inst=inst, now=now, n_bars=len(d15), last_bar=d15.index[-1],
         price_age=price_age, vwap_mode=vwap_mode,
         price=float(l15.Close), vwap=float(l15.VWAP), sma20=float(l15.SMA_20),
-        atr=float(l15.ATR), adx=float(l15.ADX), bb_up=float(l15.BB_UP),
-        bb_dn=float(l15.BB_DN),
+        atr=float(l15.ATR), atr_avg20=float(d15["ATR"].tail(20).mean()),
+        adx=float(l15.ADX), bb_up=float(l15.BB_UP), bb_dn=float(l15.BB_DN),
         h1_close=float(l1h.Close), h1_sma20=float(l1h.SMA_20),
         h1_vwap=float(l1h.VWAP), n_1h_today=n_1h_today,
         prev_high=float(prev.High.max()), prev_low=float(prev.Low.min()),
         prev_close=float(prev.Close.iloc[-1]), pivots=pivots,
+        risk_pct=cfg["risk_pct"], bars_left=bars_remaining(now),
     )
 
     # --- votes ------------------------------------------------------------- #
-    ev.risk_pct = cfg["risk_pct"]
     ev.votes = score_votes(l15, l1h, tol=0.1 * l15.ATR)
     ev.net = sum(v for _, v, _ in ev.votes)
     ev.cast = sum(1 for _, v, _ in ev.votes if v != 0)
@@ -440,44 +495,48 @@ def evaluate(inst: Instrument, cfg: dict, force: bool = False,
     # --- setup ------------------------------------------------------------- #
     if ev.direction != 0:
         today = [b for b in d15.index if b.date() == now.date()]
-        setup, note = build_setup(l15.Close, l15.ATR, d15.loc[today, "Low"].min(),
-                                  d15.loc[today, "High"].max(), pivots, ev.direction, cfg)
+        setup, note = build_setup(
+            l15.Close, l15.ATR, d15.loc[today, "Low"].min(), d15.loc[today, "High"].max(),
+            pivots, ev.direction, cfg,
+            extra_levels={"PDH": ev.prev_high, "PDL": ev.prev_low, "VWAP": ev.vwap})
         if note:
             ev.notes.append(note)
         ev.setup = setup
 
         if setup is None:
             ev.blocks.append("stop distance is zero - bad structure")
-        elif setup["net_rr"] < cfg["min_rr"]:
-            ev.blocks.append(f"net R:R {setup['net_rr']:.2f} < {cfg['min_rr']} after costs")
         else:
-            side = "R" if ev.direction > 0 else "S"
-            ahead = [t for k, t in pivots.items()
-                     if k.startswith(side)
-                     and (t > l15.Close if ev.direction > 0 else t < l15.Close)]
-            if ahead:
-                near = min(ahead, key=lambda t: abs(t - l15.Close))
-                if abs(near - l15.Close) < cfg["min_room_atr"] * l15.ATR:
-                    ev.blocks.append(f"price is sitting on {near:,.2f} - only "
-                                     f"{abs(near - l15.Close):.0f} pts "
-                                     f"({abs(near - l15.Close) / l15.ATR:.1f} ATR) of room; "
-                                     f"wait for a close beyond it")
+            if setup["stop_nudge"]:
+                ev.notes.append(f"stop pushed clear of {setup['stop_nudge']} "
+                                f"(it was parked on the level)")
+            ev.sigma_mult = (setup["reward"] / (l15.ATR * math.sqrt(max(ev.bars_left, 1)))
+                             if ev.bars_left else float("inf"))
+            if len(setup["obstacles"]) > 1:
+                nxt = setup["obstacles"][1]
+                ev.next_level = (nxt[0], nxt[1], abs(nxt[1] - setup["entry"]))
+
+            if setup["net_rr"] < cfg["min_rr"]:
+                ev.blocks.append(
+                    f"first level {setup['target_name']} {setup['target']:,.2f} pays only "
+                    f"1:{setup['net_rr']:.2f} net - the trade cannot skip it to reach a "
+                    f"further pivot")
+            elif ev.bars_left < 3:
+                ev.blocks.append(f"only {ev.bars_left} bar(s) left before the square-off")
+            elif ev.sigma_mult > cfg["max_sigma"]:
+                ev.blocks.append(
+                    f"target needs {ev.sigma_mult:.1f} sigma of travel in the "
+                    f"{ev.bars_left} bars left (limit {cfg['max_sigma']:.1f})")
+            else:
+                ahead = setup["obstacles"]
+                if ahead and abs(ahead[0][1] - l15.Close) < cfg["min_room_atr"] * l15.ATR:
+                    room = abs(ahead[0][1] - l15.Close)
+                    ev.blocks.append(
+                        f"price is sitting on {ahead[0][1]:,.2f} - only {room:.0f} pts "
+                        f"({room / l15.ATR:.1f} ATR) of room; wait for a close beyond it")
 
         if setup is not None:
             (ev.lots, ev.risk_rs, ev.per_lot,
              ev.needed) = size_position(setup, cfg, inst.lot_size)
-            ev.target_key = next((k for k, v in pivots.items()
-                                  if abs(v - setup["target"]) < 0.01), "2R")
-            ordered = sorted(
-                (t for k, t in pivots.items()
-                 if k.startswith("R" if setup["direction"] > 0 else "S")
-                 and (t > setup["entry"] if setup["direction"] > 0 else t < setup["entry"])),
-                reverse=setup["direction"] < 0)
-            if ordered:
-                ev.first_level = ordered[0]
-                ev.first_pts = abs(ordered[0] - setup["entry"])
-                ev.first_key = next((k for k, v in pivots.items()
-                                     if abs(v - ordered[0]) < 0.01), "level")
 
     today_mask = [b.date() == now.date() for b in d15.index]
     if any(today_mask):
@@ -489,24 +548,22 @@ def evaluate(inst: Instrument, cfg: dict, force: bool = False,
 def setup_rows(ev: Evaluation) -> list[tuple[str, str, str]]:
     """The trade table as (item, value, detail) - shared by CLI and browser."""
     s = ev.setup
+    stop_detail = f"{s['risk']:.1f} pts ({s['risk'] / s['entry'] * 100:.2f}%)"
+    if s["stop_nudge"]:
+        stop_detail += f"; clear of {s['stop_nudge']}"
     rows = [
         ("Entry", f"{s['entry']:,.2f}", "market / on trigger"),
-        ("Stop loss", f"{s['stop']:,.2f}",
-         f"{s['risk']:.1f} pts ({s['risk'] / s['entry'] * 100:.2f}%)"),
-        (f"Target {ev.target_key}", f"{s['target']:,.2f}",
-         f"{s['reward'] / ev.atr:.1f} ATR"
-         + (" - needs a trend day" if s["reward"] / ev.atr > 3 else "")),
+        ("Stop loss", f"{s['stop']:,.2f}", stop_detail),
+        (f"Target {s['target_name']}", f"{s['target']:,.2f}",
+         f"{s['reward'] / ev.atr:.1f} ATR, {ev.sigma_mult:.1f} sigma / "
+         f"{ev.bars_left} bars left"),
         ("R:R", f"1:{s['gross_rr']:.2f}",
          f"1:{s['net_rr']:.2f} net of {s['cost']:.0f} pts"),
     ]
-    if ev.first_level is not None and abs(ev.first_level - s["target"]) > 0.01:
-        rows.append((f"First {ev.first_key}", f"{ev.first_level:,.2f}",
-                     f"{ev.first_pts:.0f} pts  ->  1:{ev.first_pts / s['risk']:.2f}"))
-        if s["reward"] > ev.first_pts + 1e-9:
-            blend = 0.5 * ev.first_pts + 0.5 * s["reward"]
-            rows.append(("Scale-out", "50 / 50",
-                         f"blended 1:{blend / s['risk']:.2f}  "
-                         f"/  1:{(blend - s['cost']) / (s['risk'] + s['cost']):.2f} net"))
+    if ev.next_level is not None:
+        name, value, dist = ev.next_level
+        rows.append((f"Runner {name}", f"{value:,.2f}",
+                     f"{dist:.0f} pts  ->  1:{dist / s['risk']:.2f}"))
     rows.append(("Size", f"{ev.lots} lot(s)",
                  f"Rs {ev.per_lot:,.0f}/lot; need Rs {ev.needed / 1e5:,.1f}L at "
                  f"{ev.risk_pct:g}%"
@@ -693,7 +750,8 @@ def render() -> None:
         c = st.columns(4)
         c[0].metric("Price", f"{ev.price:,.2f}")
         c[1].metric("VWAP", f"{ev.vwap:,.2f}", f"{ev.price - ev.vwap:+,.1f}")
-        c[2].metric("ATR (14)", f"{ev.atr:,.1f}")
+        c[2].metric("ATR (14)", f"{ev.atr:,.1f}",
+                    f"20-bar {ev.atr_avg20:,.1f} ({ev.atr / ev.atr_avg20 - 1:+.0%})")
         c[3].metric("ADX (14)", f"{ev.adx:,.1f}")
 
         st.caption(f"{ev.n_bars} bars · last closed {ev.last_bar:%H:%M} "
