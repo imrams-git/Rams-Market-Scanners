@@ -187,8 +187,27 @@ def load_module_from_file(module_name: str, file_name: str):
         return mod
     return None
 
+def _display_frame(df):
+    """Arrow-safe copy for Streamlit.
+
+    st.dataframe() serialises through Arrow, which refuses a column holding
+    mixed types. Days2Earn mixes ints with the string "N/A", so the whole
+    table failed to render and the page showed nothing under "Long setups".
+    Coerce object columns to text for DISPLAY only - the underlying frame
+    keeps its numbers, because the earnings gate parses them with
+    pd.to_numeric(..., errors="coerce").
+    """
+    if df is None or getattr(df, "empty", True):
+        return df
+    out = df.copy()
+    for c in out.columns:
+        if out[c].dtype == object:
+            out[c] = out[c].map(
+                lambda v: "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v))
+    return out
+
 # Renders a completed VolumeAlertChecker run (tables, downloads, packet preview)
-def render_volume_scan(scan):
+def render_volume_scan(scan, key_prefix="us"):
     longs = scan.get("longs")
     shorts = scan.get("shorts")
     n_long = 0 if longs is None else len(longs)
@@ -213,13 +232,13 @@ def render_volume_scan(scan):
 
     st.subheader("Long setups")
     if n_long:
-        st.dataframe(longs, hide_index=True, use_container_width=True)
+        st.dataframe(_display_frame(longs), hide_index=True, use_container_width=True)
     else:
         st.write("None passed the quality gates.")
 
     st.subheader("Short setups")
     if n_short:
-        st.dataframe(shorts, hide_index=True, use_container_width=True)
+        st.dataframe(_display_frame(shorts), hide_index=True, use_container_width=True)
     else:
         st.write("None passed the quality gates.")
 
@@ -237,13 +256,13 @@ def render_volume_scan(scan):
         st.download_button("Download AI packet (.md)", packet_text or "no packet",
                            file_name=os.path.basename(scan.get("packet") or "AI_PACKET.md"),
                            mime="text/markdown", disabled=not packet_text,
-                           key="us_packet_dl")
+                           key=f"{key_prefix}_packet_dl")
         st.caption("Attach this file to the chat for the top-5 pick.")
     with c2:
         st.download_button("Download full results (.csv)", csv_text or "no csv",
                            file_name=os.path.basename(scan.get("csv") or "US_Matching.csv"),
                            mime="text/csv", disabled=not csv_text,
-                           key="us_csv_dl")
+                           key=f"{key_prefix}_csv_dl")
         st.caption("Every row, including what was excluded and why.")
 
     if exclusions:
@@ -264,18 +283,35 @@ def render_volume_scan(scan):
 if selected_script == "India Volume Matching":
     st.subheader("📈 Institutional Volume Magnetism Scanner (India)")
     st.markdown("Scans for high-volume momentum candles and checks if support/resistance levels remain unbroken.")
-    n_bars = st.slider("Lookback Bars", min_value=20, max_value=200, value=100)
-    
-    if st.button("Execute Volume Scan", type="primary"):
-        with st.spinner("Processing volume imbalances..."):
-            india_matching = importlib.import_module("Sl_India_matching") 
+
+    india_matching = None
+    try:
+        india_matching = importlib.import_module("Sl_India_matching")
+    except Exception:
+        india_matching = load_module_from_file("Sl_India_matching", "Sl_India_matching.py")
+
+    if india_matching is None:
+        st.error("⚠️ Could not load `Sl_India_matching.py`. Save `1_india_matching.py` as "
+                 "`Sl_India_matching.py` in this folder.")
+    else:
+        n_bars = st.slider("Lookback Bars", min_value=20, max_value=200, value=100)
+
+        if st.button("Execute Volume Scan", type="primary"):
             checker = india_matching.VolumeAlertChecker()
-            result_df = checker.run(INDIA_SYMBOLS, n_bars=n_bars)
-            
-            if result_df is not None and not result_df.empty:
-                st.success("Scan Complete!")
-            else:
+            with st.spinner("Scanning... a cold cache takes a few minutes; later runs reuse it."):
+                checker.run(INDIA_SYMBOLS, n_bars=n_bars)
+            st.session_state["india_volume_scan"] = dict(checker.last_run)
+
+        scan = st.session_state.get("india_volume_scan")
+        if scan is None:
+            st.info("No results yet. Press Execute Volume Scan.")
+        else:
+            if (scan.get("longs") is None or scan["longs"].empty) and \
+               (scan.get("shorts") is None or scan["shorts"].empty):
                 st.warning("No levels matched current parameters.")
+            else:
+                st.success("Scan Complete!")
+            render_volume_scan(scan, key_prefix="india")
 
 # --- SCRIPT 2: US Volume Matching ---
 elif selected_script == "US Volume Matching":
