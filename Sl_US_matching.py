@@ -1872,6 +1872,25 @@ def _read_text(path):
         return ""
 
 
+def _display_frame(df):
+    """Arrow-safe copy for Streamlit.
+
+    st.dataframe() serialises through Arrow, which refuses a column holding
+    mixed types. Days2Earn mixes ints with the string "N/A", so the whole
+    table failed to render and the page showed nothing under "Long setups".
+    Coerce object columns to text for DISPLAY only - the underlying frame
+    keeps its numbers, because the earnings gate parses them with
+    pd.to_numeric(..., errors="coerce").
+    """
+    if df is None or getattr(df, "empty", True):
+        return df
+    out = df.copy()
+    for c in out.columns:
+        if out[c].dtype == object:
+            out[c] = out[c].map(
+                lambda v: "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v))
+    return out
+
 def _render_app(checker, symbols):
     """Browser UI. Results live in session_state so widget clicks do not
     re-run a multi-minute scan."""
@@ -1909,13 +1928,13 @@ def _render_app(checker, symbols):
 
     st.subheader("Long setups")
     if n_long:
-        st.dataframe(longs, use_container_width=True, hide_index=True)
+        st.dataframe(_display_frame(longs), use_container_width=True, hide_index=True)
     else:
         st.write("None passed the gates.")
 
     st.subheader("Short setups")
     if n_short:
-        st.dataframe(shorts, use_container_width=True, hide_index=True)
+        st.dataframe(_display_frame(shorts), use_container_width=True, hide_index=True)
     else:
         st.write("None passed the gates.")
 
