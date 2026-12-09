@@ -1,3 +1,12 @@
+# ============================================================================
+# BUILD 2026-12-09  |  R:R ranking + active-criteria block + trend filters
+# ----------------------------------------------------------------------------
+# If this line says 2026-12-09, you have the build with:
+#   - R:R ranking (target% / 1.5 x ATR%), tables sorted best-first
+#   - ACTIVE CRITERIA block at the top of the run and in the packet
+#   - trend filters inside the script (ANALYSIS_FILTERS=0 disables)
+#   - no tier summary
+# ============================================================================
 """
 US Quantitative Scanner  (rev 3 -- download reliability fixes)
 
