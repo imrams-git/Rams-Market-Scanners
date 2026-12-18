@@ -221,6 +221,35 @@ SESSION_OPEN = (9, 15)      # NSE regular session, IST
 SESSION_CLOSE = (15, 30)
 SESSION_MINUTES = 375.0     # 09:15 -> 15:30
 
+# NSE F&O underlyings, from nsearchives fo_mktlots.csv. Only these can be
+# shorted beyond intraday (futures, options or SLB). Refresh when NSE revises
+# the segment - the list changes a few times a year.
+FO_SYMBOLS = frozenset({
+    "360ONE", "ABB", "ABCAPITAL", "ACUTAAS", "ADANIENSOL", "ADANIENT", "ADANIGREEN", "ADANIPORTS", "ADANIPOWER", "ALKEM",
+    "AMBER", "AMBUJACEM", "ANANDRATHI", "ANGELONE", "APARINDS", "APLAPOLLO", "APOLLOHOSP", "ASHOKLEY", "ASIANPAINT", "ASTRAL",
+    "ATHERENERG", "AUBANK", "AUROPHARMA", "AXISBANK", "BAJAJ-AUTO", "BAJAJFINSV", "BAJFINANCE", "BANDHANBNK", "BANKBARODA", "BANKINDIA",
+    "BDL", "BEL", "BHARATFORG", "BHARTIARTL", "BHEL", "BIOCON", "BLUESTARCO", "BOSCHLTD", "BPCL", "BRITANNIA",
+    "BSE", "CAMS", "CANBK", "CDSL", "CGPOWER", "CHOLAFIN", "CIPLA", "COALINDIA", "COCHINSHIP", "COFORGE",
+    "COLPAL", "CONCOR", "COROMANDEL", "CROMPTON", "CUB", "CUMMINSIND", "DABUR", "DATAPATTNS", "DELHIVERY", "DIVISLAB",
+    "DIXON", "DLF", "DMART", "DRREDDY", "EICHERMOT", "ENRIN", "ETERNAL", "FEDERALBNK", "FINNIFTY", "FORCEMOT",
+    "FORTIS", "GAIL", "GLENMARK", "GMRAIRPORT", "GODFRYPHLP", "GODREJCP", "GODREJPROP", "GRASIM", "GVT&D", "HAL",
+    "HAVELLS", "HCLTECH", "HDFCAMC", "HDFCBANK", "HDFCLIFE", "HEROMOTOCO", "HINDALCO", "HINDPETRO", "HINDUNILVR", "HINDZINC",
+    "HYUNDAI", "ICICIBANK", "ICICIGI", "ICICILIFE", "IDEA", "IDFCFIRSTB", "INDHOTEL", "INDIANB", "INDIGO", "INDUSINDBK",
+    "INDUSTOWER", "INFY", "INOXWIND", "IOC", "IRFC", "ITC", "JINDALSTEL", "JIOFIN", "JSWENERGY", "JSWSTEEL",
+    "JUBLFOOD", "KALYANKJIL", "KARURVYSYA", "KAYNES", "KEI", "KFINTECH", "KOTAKBANK", "KPITTECH", "LAURUSLABS", "LICHSGFIN",
+    "LICI", "LODHA", "LT", "LTF", "LTM", "LUPIN", "M&M", "MAHABANK", "MANAPPURAM", "MANKIND",
+    "MARICO", "MARUTI", "MAXHEALTH", "MAZDOCK", "MCX", "MFSL", "MIDCPNIFTY", "MOTHERSON", "MOTILALOFS", "MPHASIS",
+    "MUTHOOTFIN", "NAM-INDIA", "NATIONALUM", "NAUKRI", "NAVINFLUOR", "NBCC", "NESTLEIND", "NHPC", "NIFTYFPI", "NIFTYNXT50",
+    "NMDC", "NTPC", "NYKAA", "OBEROIRLTY", "OFSS", "OIL", "ONGC", "PAGEIND", "PATANJALI", "PAYTM",
+    "PERSISTENT", "PETRONET", "PFC", "PGEL", "PHOENIXLTD", "PIDILITIND", "PIIND", "PNB", "PNBHOUSING", "POLICYBZR",
+    "POLYCAB", "POWERGRID", "POWERINDIA", "PREMIERENE", "PRESTIGE", "RADICO", "RBLBANK", "RECLTD", "RELIANCE", "RVNL",
+    "SAGILITY", "SAIL", "SBICARD", "SBILIFE", "SBIN", "SHREECEM", "SHRIRAMFIN", "SIEMENS", "SOLARINDS", "SONACOMS",
+    "SRF", "SUNPHARMA", "SUPREMEIND", "SUZLON", "SWIGGY", "SYRMA", "TATACONSUM", "TATAELXSI", "TATAPOWER", "TATASTEEL",
+    "TCS", "TECHM", "TIINDIA", "TITAN", "TMPV", "TORNTPHARM", "TRENT", "TVSMOTOR", "UJJIVANSFB", "ULTRACEMCO",
+    "UNIONBANK", "UNITDSPR", "UNOMINDA", "UPL", "VBL", "VEDL", "VMM", "VOLTAS", "WAAREEENER", "WIPRO",
+    "YESBANK", "ZYDUSLIFE",
+})
+
 MARKET_INDICES = {"NIFTY 50": "^NSEI", "MIDCAP 50": "^NSEMDCP50",
                   "INDIA VIX": "^INDIAVIX"}
 REGIME_INDEX = "MIDCAP 50"   # the scan trades midcaps, so this sets the regime
@@ -415,13 +444,27 @@ class VolumeAlertChecker:
 
         self.min_price = _env_float("MIN_PRICE", 20.0)         # rupees per share
         self.min_dollar_vol = _env_float("MIN_DOLLAR_VOL", 5.0e7)  # 20d rupee value (5 cr)
-        self.max_pe = _env_float("MAX_PE", 60.0)
+        self.max_pe = _env_float("MAX_PE", 0.0)   # 0 = PE not gated
         self.min_rvol_d = _env_float("MIN_RVOL_D", 0.5)
+        # Target distance in ATRs. 6.0 approximates a two-week horizon
+        # at roughly one ATR of travel per session.
+        self.min_atrx = _env_float("MIN_ATRX", 1.5)
+        self.max_atrx = _env_float("MAX_ATRX", 6.0)
+        # R:R is capped so a distant target cannot outrank a clean
+        # close one purely by being far away (R:R == ATRx / 1.5).
+        self.max_rr = _env_float("MAX_RR", 3.0)
+        # REQUIRE_FO=1 hides shorts on names with no derivatives, which
+        # can only be shorted intraday. Longs are never affected.
+        self.require_fo = os.environ.get("REQUIRE_FO", "1").strip().lower() \
+            not in ("0", "false", "no", "off")
+        # VIX distance from its own 50DMA that marks a stressed tape
+        self.vix_hot = _env_float("VIX_HOT", 15.0)
         # ANALYSIS_FILTERS=0 gives the raw setup list without the trend rules
         self.analysis_filters = os.environ.get("ANALYSIS_FILTERS", "1").strip().lower() \
             not in ("0", "false", "no", "off")
         self.min_days_to_earnings = _env_float("MIN_DAYS_EARN", 5)
-        self.max_target_atr = _env_float("MAX_TARGET_ATR", 4.0)
+        # Must track MAX_ATRX: a lower value here would silently cap the ATRx window
+        self.max_target_atr = _env_float("MAX_TARGET_ATR", 6.0)
         # keep the handoff packet small enough to paste into a chat
         self.max_packet_rows = int(_env_float("MAX_PACKET_ROWS", 40))
         # SERIAL by default. Concurrency is what trips Yahoo's limiter: the
@@ -813,6 +856,15 @@ class VolumeAlertChecker:
                 return float(volume.iloc[i]) / float(base)
 
             dollar_vol = (close * volume).shift(1).rolling(window=20).mean()
+            # Daily ATR as a % of price. Stops must be sized off THIS, not off
+            # the row's own timeframe: a 1-hour ATR is ~0.6% of price, which
+            # makes a 1.5x stop a fraction of a daily range and inflates R:R.
+            if 'High' in df_d.columns and 'Low' in df_d.columns:
+                _rng = (df_d['High'] - df_d['Low']).tail(14)
+                atr_pct_daily = float(_rng.mean() / close.iloc[-1] * 100.0) \
+                    if len(_rng) and close.iloc[-1] else float("nan")
+            else:
+                atr_pct_daily = float("nan")
             dma50_series = close.rolling(window=50).mean()
             prev_dma50 = float(dma50_series.iloc[-21]) if len(dma50_series) > 21 else float("nan")
             ctx = {
@@ -834,6 +886,7 @@ class VolumeAlertChecker:
                 # session is excluded on purpose: comparing an hour of volume to
                 # a full-day average makes every name look dead early in the day.
                 "rvol_3d": self._median_rvol(_ratio(-2), _ratio(-3), _ratio(-4)),
+                "atr_pct_daily": atr_pct_daily,
                 "is_coiled": self.is_coiled_squeeze(df_d),
             }
         except Exception:
@@ -883,6 +936,48 @@ class VolumeAlertChecker:
                 continue
         return out
 
+    def regime_multiplier(self, side):
+        """How much to size a trade given the index regime.
+
+        Returns 1.0 in a supportive tape, 0.5 when the index is working
+        against the trade. It never returns 0 - both sides are still screened
+        every run, this only sizes the risk.
+
+        Long is hostile when the index sits below its 50DMA, that average is
+        falling, and VIX is well above its own average. Short is the mirror.
+        """
+        regime = next((m for m in self.market_context
+                       if m.get("name") == REGIME_INDEX), None)
+        if regime is None:
+            return 1.0
+        vix = next((m for m in self.market_context
+                    if "VIX" in str(m.get("name", "")).upper()), None)
+        vix_hot = vix is not None and vix["vs50"] >= self.vix_hot
+        vix_calm = vix is not None and vix["vs50"] <= -self.vix_hot
+        below = regime["vs50"] < 0
+        falling = regime["slope"] < 0
+        # The index direction alone decides which side is fighting the tape.
+        # VIX only adds stress to the long side - requiring a *calm* VIX before
+        # flagging shorts was too strict: it left shorts at full size in an
+        # obviously rising market.
+        if side == "long":
+            hostile = (below and falling) or vix_hot
+        else:
+            hostile = (not below) and (not falling)
+        return 0.5 if hostile else 1.0
+
+    def regime_summary(self):
+        """One line describing what the tape means for position size."""
+        regime = next((m for m in self.market_context
+                       if m.get("name") == REGIME_INDEX), None)
+        if regime is None:
+            return "Regime unknown - size at 1.0x"
+        long_x = self.regime_multiplier("long")
+        short_x = self.regime_multiplier("short")
+        return (f"Size: longs {long_x:.1f}x, shorts {short_x:.1f}x  "
+                f"({REGIME_INDEX} {regime['vs50']:+.2f}% vs 50DMA, "
+                f"slope {regime['slope']:+.2f}%)")
+
     def print_market_context(self):
         if not self.market_context:
             return
@@ -896,6 +991,7 @@ class VolumeAlertChecker:
         if regime:
             print(f"  Regime: {REGIME_INDEX} 50DMA {regime['trend']} "
                   f"({regime['slope']:+.2f}% over 20 sessions)")
+        print("  " + self.regime_summary())
 
     def _mtf_rsi(self, symbol, hourly_frame, daily_frame) -> dict:
         """RSI on the 1Hr, daily and weekly charts for one symbol.
@@ -1604,9 +1700,9 @@ class VolumeAlertChecker:
         """Markdown table of the ranked rows -- everything needed to rank them."""
         if frame is None or frame.empty:
             return "_none_"
-        cols = [("Symbol", "Symbol"), ("Sector", "Sector"), ("TF", "TF"),
+        cols = [("Symbol", "Symbol"), ("Sector", "Sector"), ("FO", "F&O"), ("TF", "TF"),
                 ("CMP", "CMP"), ("Unbrk", "Tgt1"), ("Tgt2", "Tgt2"), ("Tgt3", "Tgt3"),
-                ("Wk1", "Wk1"), ("Wk2", "Wk2"), ("%Diff", "%Diff"), ("RR", "R:R"),
+                ("Wk1", "Wk1"), ("Wk2", "Wk2"), ("%Diff", "%Diff"), ("RR", "R:R"), ("Stop", "Stop"), ("Size", "Size"),
                 ("ATRx", "ATRx"), ("Ago", "Ago"), ("RSI", "RSI"),
                 ("RSI_H", "RSI-H"), ("RSI_D", "RSI-D"), ("RSI_W", "RSI-W"),
                 ("RVOL_D", "RVOL_D"), ("RVOL_3D", "RVOL_3D"), ("Confl", "Confl"), ("PE", "PE"),
@@ -1681,6 +1777,8 @@ class VolumeAlertChecker:
                 A(f"| {m['name']} | {m['close']:,.2f} | {m['vs50']:+.2f}% | "
                   f"{m['slope']:+.2f}% | {m['rsi']:.1f} | {m['trend']} |")
             A("")
+            A(f"**{self.regime_summary()}**")
+            A("")
 
         A("## LONG setups (ImbHigh - price above an unmitigated resistance level)")
         A("")
@@ -1696,17 +1794,22 @@ class VolumeAlertChecker:
         if _top is not None and not _top.empty:
             A("## Ranked shortlist - best R:R first")
             A("")
-            A("R:R = target% / (1.5 x ATR%): reward per unit of risk on a 1.5-ATR stop. "
-              "Blk = a weekly level sits between price and target and must be cleared first.")
+            A(f"R:R = target% / (1.5 x ATR%), capped at {self.max_rr:g}: reward per "
+              f"unit of risk on a 1.5-ATR stop. Ties break on Confl, then slope, then "
+              f"level age. Blk = a weekly level sits between "
+              f"price and target and must be cleared first.")
             A("")
-            A("| # | Symbol | Side | CMP | Tgt1 | R:R | Risk% | Blk | 50DMA slope% | RVOL_3D |")
-            A("|---|---|---|---|---|---|---|---|---|---|")
+            A("| # | Symbol | Side | CMP | Tgt1 | R:R | Risk% | Stop | Size | Blk | 50DMA slope% | RVOL_3D |")
+            A("|---|---|---|---|---|---|---|---|---|---|---|---|")
             for _i, (_, _r) in enumerate(_top.iterrows(), 1):
                 _side = "LONG" if _r.get("Imb") == "ImbHigh" else "SHORT"
                 try:
                     A(f"| {_i} | {_r['Symbol']} | {_side} | {float(_r['CMP']):,.2f} | "
                       f"{float(_r['Unbrk']):,.2f} | {float(_r['RR']):.2f} | "
-                      f"{float(_r['Risk%']):.1f} | {_r.get('Blocked') or '-'} | "
+                      f"{float(_r['Risk%']):.1f} | "
+                      f"{float(_r.get('Stop', float('nan'))):,.2f} | "
+                      f"{float(_r.get('Size', 1.0)):.1f}x | "
+                      f"{_r.get('Blocked') or '-'} | "
                       f"{float(_r['Slope50']):+.1f} | {float(_r['RVOL_3D']):.2f} |")
                 except (TypeError, ValueError, KeyError):
                     continue
@@ -1787,7 +1890,7 @@ class VolumeAlertChecker:
             trend = "NOT ENFORCED (ANALYSIS_FILTERS=0) - raw setup list"
         rows = [
             ("Trend", trend),
-            ("ATRx", "1.5 - 3.0  (target distance in ATRs; below = too close, above = too far)"),
+            ("ATRx", f"{self.min_atrx:g} - {self.max_atrx:g}  (target distance in ATRs; below = too close, above = too far)"),
             ("RSI-D", "50-65 long / 25-45 short"),
             ("Extension", "max 15% above/below the 50DMA"),
             ("Volume", f"RVOL_3D >= {self.min_rvol_d:g} to survive the gate; "
@@ -1795,10 +1898,13 @@ class VolumeAlertChecker:
             ("Price", f">= {cur}{self.min_price:g}, 20d traded value >= "
                       + (f"{cur}{self.min_dollar_vol / 1e7:g} cr" if cur == "\u20b9"
                          else f"{cur}{self.min_dollar_vol:,.0f}")),
-            ("PE", f"<= {self.max_pe:g} where available"),
+            ("PE", "not gated" if self.max_pe <= 0 else f"<= {self.max_pe:g} where available"),
+            ("F&O", "shorts must be F&O-eligible" if getattr(self, "require_fo", True)
+                    else "not enforced (REQUIRE_FO=0)"),
             ("Earnings", f"no results within {self.min_days_to_earnings:g} days"),
             ("Target", f"<= {self.max_target_atr:g} x ATR away"),
-            ("Ranking", "R:R = target% / (1.5 x ATR%), best first"),
+            ("Ranking", f"R:R = target% / (1.5 x ATR%), capped at {self.max_rr:g}; "
+                    f"ties break on Confl, then 50DMA slope, then level age"),
         ]
         return [f"{k:<11}{v}" for k, v in rows]
 
@@ -1846,9 +1952,21 @@ class VolumeAlertChecker:
         out = frame.copy()
         pct = pd.to_numeric(out["%Diff"], errors="coerce")
         atrp = pd.to_numeric(out["ATR%"], errors="coerce")
-        risk = 1.5 * atrp
+        # Prefer the daily ATR so the stop is tradeable regardless of which
+        # timeframe produced the row. Fall back to the row ATR if unavailable.
+        _daily = [ (self._daily_cache.get(str(sym)) or {}).get("atr_pct_daily", np.nan)
+                   for sym in out.get("Symbol", []) ]
+        _daily = pd.Series(_daily, index=out.index, dtype="float64")
+        risk = 1.5 * _daily.where(_daily.notna() & (_daily > 0), atrp)
         out["Risk%"] = risk.round(2)
         out["RR"] = (pct / risk.replace(0, np.nan)).round(2)
+        out["RR"] = out["RR"].clip(upper=self.max_rr)
+        # The stop the R:R is actually measured against, in price terms.
+        # This is the number that must be traded, not a tighter manual level.
+        cmp_ = pd.to_numeric(out.get("CMP"), errors="coerce")
+        sign = 1.0 if side == "long" else -1.0
+        out["Stop"] = (cmp_ * (1.0 - sign * risk / 100.0)).round(2)
+        out["Size"] = self.regime_multiplier(side)
         blocked = pd.Series(False, index=out.index)
         if "Wk1" in out.columns and "Unbrk" in out.columns:
             wk1 = pd.to_numeric(out["Wk1"], errors="coerce")
@@ -1858,11 +1976,15 @@ class VolumeAlertChecker:
         out["Blocked"] = np.where(blocked, "Wk1", "")
         score = out["RR"] - np.where(blocked, 0.25, 0.0)
         out["_sort"] = score
+        # Confluence first among ties: how many time frames agree is a measure
+        # of how real the level is, independent of how far away the target sits.
+        # Slope and level age break the remaining ties.
+        out["_confl"] = pd.to_numeric(out.get("Confl"), errors="coerce").fillna(0)
         out["_slope"] = pd.to_numeric(out.get("Slope50"), errors="coerce").fillna(-99)
         out["_ago"] = pd.to_numeric(out.get("Ago"), errors="coerce").fillna(0)
-        out = out.sort_values(["_sort", "_slope", "_ago"],
-                              ascending=[False, False, False])
-        return out.drop(columns=["_sort", "_slope", "_ago"])
+        out = out.sort_values(["_sort", "_confl", "_slope", "_ago"],
+                              ascending=[False, False, False, False])
+        return out.drop(columns=["_sort", "_confl", "_slope", "_ago"])
 
     def _apply_analysis_filters(self, d, reasons):
         """The judgement rules on top of the raw setup screen.
@@ -1893,12 +2015,20 @@ class VolumeAlertChecker:
         flag(~is_long & slope.notna() & ~(slope < 0), "short: 50DMA slope not falling")
         flag(is_long & pct.notna() & ~(pct > 0), "long: price below its 50DMA")
         flag(~is_long & pct.notna() & ~(pct < 0), "short: price above its 50DMA")
-        flag(atrx.notna() & ((atrx < 1.5) | (atrx > 3.0)),
-             "ATRx outside the 1.5-3.0 window")
+        flag(atrx.notna() & ((atrx < self.min_atrx) | (atrx > self.max_atrx)),
+             f"ATRx outside the {self.min_atrx:g}-{self.max_atrx:g} window")
         flag(is_long & rsid.notna() & ~rsid.between(50, 65), "long: RSI-D outside 50-65")
         flag(~is_long & rsid.notna() & ~rsid.between(25, 45),
              "short: RSI-D outside 25-45")
         flag(pct.notna() & (pct.abs() > 15), "more than 15% from its 50DMA")
+
+        # F&O eligibility: a short on a cash-only name can only be held
+        # intraday, so it cannot express a multi-day swing.
+        bare = d["Symbol"].astype(str).str.replace(".NS", "", regex=False)
+        d["FO"] = np.where(bare.isin(FO_SYMBOLS), "Y", "N")
+        if getattr(self, "require_fo", True):
+            flag(~is_long & (d["FO"] == "N"),
+                 "short: not F&O eligible (intraday only)")
         return d
 
     def build_lists(self, df):
@@ -2032,9 +2162,9 @@ class VolumeAlertChecker:
         top = self._top_picks(longs, shorts, limit)
         if top is None or top.empty:
             return
-        print("\nBEST R:R  (ranked, best first - R:R = target% / 1.5 x ATR%)")
+        print(f"\nBEST R:R  (R:R = target% / 1.5 x ATR%, capped at {self.max_rr:g}; ties break on Confl, then slope, then age)")
         hdr = (f"{'#':>3} {'Symbol':<15} {'Side':<6} {'CMP':>9} {'Tgt1':>9} "
-               f"{'R:R':>5} {'Risk%':>6} {'Blk':>4} {'Slope':>7} {'RV3D':>5}")
+               f"{'R:R':>5} {'Risk%':>6} {'Stop':>9} {'Size':>5} {'Blk':>4} {'Slope':>7} {'RV3D':>5}")
         print(hdr)
         print("-" * len(hdr))
         for i, (_, r) in enumerate(top.iterrows(), 1):
@@ -2043,7 +2173,9 @@ class VolumeAlertChecker:
             try:
                 print(f"{i:>3} {str(r['Symbol'])[:15]:<15} {side:<6} "
                       f"{float(r['CMP']):>9.2f} {float(r['Unbrk']):>9.2f} "
-                      f"{float(r['RR']):>5.2f} {float(r['Risk%']):>6.1f} {str(blk):>4} "
+                      f"{float(r['RR']):>5.2f} {float(r['Risk%']):>6.1f} "
+                      f"{self._num(r.get('Stop')):>9.2f} {float(r.get('Size', 1.0)):>5.1f}x "
+                      f"{str(blk):>4} "
                       f"{float(r['Slope50']):>+7.1f} {float(r['RVOL_3D']):>5.1f}")
             except (TypeError, ValueError, KeyError):
                 continue
@@ -2055,7 +2187,7 @@ class VolumeAlertChecker:
             return
         print(f"\n{title}")
         header = (f"{'#':>3} {'Symbol':<15} {'TF':<4} {'CMP':>9} {'Tgt1':>9} "
-                  f"{'Tgt2':>9} {'Tgt3':>9} {'%Diff':>6} {'R:R':>5} {'Ago':>4} "
+                  f"{'Tgt2':>9} {'Tgt3':>9} {'%Diff':>6} {'R:R':>5} {'Stop':>9} {'Ago':>4} "
                   f"{'RSI-H':>5} {'RSI-D':>5} {'RSI-W':>5} "
                   f"{'RV(D)':>6} {'RV3D':>6} {'Coil':>4} {'Cf':>3} {'PE':>7} {'D2Ern':>6}")
         print(header)
@@ -2065,6 +2197,7 @@ class VolumeAlertChecker:
                           f"{r['CMP']:>9.2f} {r['Unbrk']:>9.2f} "
                           f"{self._lvl(r.get('Tgt2')):>9} {self._lvl(r.get('Tgt3')):>9} "
                           f"{r['%Diff']:>6.2f} {self._num(r.get('RR')):>5.2f} "
+                          f"{self._num(r.get('Stop')):>9.2f} "
                           f"{int(r['Ago']):>4} "
                           f"{self._fmt(r.get('RSI_H')):>5} {self._fmt(r.get('RSI_D')):>5} "
                           f"{self._fmt(r.get('RSI_W')):>5} {r['RVOL_D']:>6.1f} "
