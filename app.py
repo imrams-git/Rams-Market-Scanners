@@ -280,7 +280,7 @@ def render_volume_scan(scan, key_prefix="us"):
 def render_hilega_scan(core, market_label, key_prefix):
     """Sidebar controls, run, tables and downloads for a Hilega-Milega screen.
 
-    `core` is one of the screener modules (nifty500_hilega_milega_screener.py or
+    `core` is one of the screener modules (Sl_India_hilega_milega_screener.py or
     sp500_hilega_milega_screener.py); it exposes run_screen(...) which returns the
     screened frame plus the CSV and Markdown report paths.
     """
@@ -787,12 +787,12 @@ elif selected_script == "NIFTY / BANKNIFTY Intraday":
 elif selected_script == "India Hilega-Milega + Levels":
     st.subheader("🇮🇳 Hilega-Milega buy screen + unbroken volume levels (NIFTY 500)")
     try:
-        hilega_in = importlib.import_module("nifty500_hilega_milega_screener")
+        hilega_in = importlib.import_module("Sl_India_hilega_milega_screener")
     except Exception:
-        hilega_in = load_module_from_file("nifty500_hilega_milega_screener",
-                                          "nifty500_hilega_milega_screener.py")
+        hilega_in = load_module_from_file("Sl_India_hilega_milega_screener",
+                                          "Sl_India_hilega_milega_screener.py")
     if hilega_in is None:
-        st.error("⚠️ Could not load `nifty500_hilega_milega_screener.py`. Keep it in the same "
+        st.error("⚠️ Could not load `Sl_India__hilega_milega_screener.py`. Keep it in the same "
                  "folder as app.py.")
     else:
         render_hilega_scan(hilega_in, "NIFTY 500", "india")
@@ -801,12 +801,12 @@ elif selected_script == "India Hilega-Milega + Levels":
 elif selected_script == "US Hilega-Milega + Levels":
     st.subheader("🇺🇸 Hilega-Milega buy screen + unbroken volume levels (S&P 500)")
     try:
-        hilega_us = importlib.import_module("sp500_hilega_milega_screener")
+        hilega_us = importlib.import_module("Sl_US_hilega_milega_screener")
     except Exception:
-        hilega_us = load_module_from_file("sp500_hilega_milega_screener",
-                                          "sp500_hilega_milega_screener.py")
+        hilega_us = load_module_from_file("Sl_US_hilega_milega_screener",
+                                          "Sl_US_hilega_milega_screener.py")
     if hilega_us is None:
-        st.error("⚠️ Could not load `sp500_hilega_milega_screener.py`. Keep it in the same "
+        st.error("⚠️ Could not load `Sl_US_hilega_milega_screener.py`. Keep it in the same "
                  "folder as app.py.")
     else:
         render_hilega_scan(hilega_us, "S&P 500", "us")
