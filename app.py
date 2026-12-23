@@ -12,9 +12,11 @@ st.sidebar.header("Select Strategy")
 selected_script = st.sidebar.selectbox(
     "Choose an analysis tool:",
     [
+        "India Hilega-Milega + Levels",
+        "US Hilega-Milega + Levels",
+        "NIFTY / BANKNIFTY Intraday",
         "India Volume Matching", 
         "US Volume Matching", 
-        "NIFTY / BANKNIFTY Intraday",
         "India DIY Coiled & Breakout Screener",
         "US DIY Coiled & Breakout Screener",
         "India SMA200 And Matching",
@@ -273,6 +275,122 @@ def render_volume_scan(scan, key_prefix="us"):
     if packet_text:
         with st.expander("Preview the AI packet"):
             st.markdown(packet_text)
+
+
+def render_hilega_scan(core, market_label, key_prefix):
+    """Sidebar controls, run, tables and downloads for a Hilega-Milega screen.
+
+    `core` is one of the screener modules (nifty500_hilega_milega_screener.py or
+    sp500_hilega_milega_screener.py); it exposes run_screen(...) which returns the
+    screened frame plus the CSV and Markdown report paths.
+    """
+    with st.sidebar:
+        st.markdown(f"**{market_label} settings**")
+        tf = st.selectbox("Timeframe", ["D", "4H"], index=0, key=f"{key_prefix}_tf")
+        prior = st.slider("Bars green stayed at/below 50", 1, 5, 2, key=f"{key_prefix}_prior")
+        red_low = st.number_input("Red line floor", 40.0, 55.0, 45.0, 0.5, key=f"{key_prefix}_redlow")
+        rise = st.slider("Red rising over N bars", 1, 5, 1, key=f"{key_prefix}_rise")
+        months = st.slider("Level window (months)", 1, 12, 6, key=f"{key_prefix}_months")
+        rv_thr = st.slider("Relative volume threshold", 1.0, 5.0, 2.0, 0.5, key=f"{key_prefix}_rv")
+        workers = st.slider("Parallel downloads", 2, 12, 6, key=f"{key_prefix}_workers")
+        limit = st.number_input("Limit symbols (0 = all)", 0, 600, 0, 10, key=f"{key_prefix}_limit")
+
+    st.markdown(
+        "Buy rule: **RSI(9) > 50**, the green line (EMA3 of RSI) above 50 after a run at or "
+        "below 50, and the red line (WMA21 of RSI) above the floor, below the green line and "
+        "rising. Each match is then scanned for the nearest **unbroken high-volume level** on "
+        "1H/2H/4H/D and sorted by % from CMP to the highest of those targets. "
+        "DMA, 52-week range, PE/PB and days-to-earnings are shown for context."
+    )
+
+    if st.button("Run Hilega-Milega scan", type="primary", key=f"{key_prefix}_run"):
+        bar = st.progress(0.0, text="Starting...")
+        note = st.empty()
+
+        def progress(stage, done, total):
+            frac = (done / total) if total else 0.0
+            bar.progress(min(1.0, frac), text=f"{stage}  {done}/{total}")
+            if stage == "Fetching prices":
+                note.caption(f"{done} of {total} symbols priced")
+
+        try:
+            res = core.run_screen(tf=tf, prior_bars=prior, red_low=red_low, rise_bars=rise,
+                                  level_months=months, rv_thr=rv_thr, workers=int(workers),
+                                  limit=int(limit), out_dir="output", progress=progress)
+            st.session_state[f"{key_prefix}_hilega"] = res
+            bar.progress(1.0, text=f"Done in {res['elapsed']:.1f}s")
+            note.empty()
+        except Exception as exc:                       # noqa: BLE001
+            bar.empty()
+            note.empty()
+            st.error(f"Scan failed: {exc}")
+            return
+
+    res = st.session_state.get(f"{key_prefix}_hilega")
+    if not res:
+        st.info("Press **Run Hilega-Milega scan** to build today's list.")
+        return
+
+    df = res["screened"]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Last bar", res["last_bar"])
+    c2.metric("Names priced", res["analysed"])
+    c3.metric("Matches", len(df))
+    c4.metric("Run time", f"{res['elapsed']:.0f}s")
+    if res["failed"]:
+        st.caption(f"{len(res['failed'])} symbols had no usable data: "
+                   + ", ".join(res["failed"][:12]))
+
+    if df.empty:
+        st.warning("No stock passed the buy rule on these settings. Loosen the prior-bars or "
+                   "red-line floor, or switch timeframe.")
+        return
+
+    signal_cols = [c for c in ["Symbol", "Company", "Close", "Chg%", "TurnoverCr", "TurnoverM",
+                               "RSI9", "EMA3", "WMA21", "BarsSinceCross50",
+                               "PriorBarsBelow50"] if c in df.columns]
+    level_cols = [c for c in ["Symbol", "CMP", "Target", "TargetTF", "BarsAgo", "PctToTarget",
+                              "Support", "Lvl_1H", "Lvl_2H", "Lvl_4H", "Lvl_D", "LevelNote",
+                              "D2Ern"] if c in df.columns]
+    trend_cols = [c for c in ["Symbol", "CMP", "SMA50", "SMA200", "PctVs50", "PctVs200",
+                              "High52", "Low52", "From52High", "PE", "FwdPE", "PB",
+                              "MktCapB"] if c in df.columns]
+
+    t1, t2, t3 = st.tabs(["Signals + levels", "Trend & valuation", "Full table"])
+    with t1:
+        st.caption("Sorted by % from CMP to the unbroken-level target, highest first.")
+        st.dataframe(_display_frame(df[level_cols]), hide_index=True, use_container_width=True)
+    with t2:
+        st.caption("DMA and valuation from Yahoo. Blank PE/PB means the field was not published.")
+        st.dataframe(_display_frame(df[trend_cols]), hide_index=True, use_container_width=True)
+    with t3:
+        st.dataframe(_display_frame(df[signal_cols]), hide_index=True, use_container_width=True)
+
+    def read(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return fh.read()
+        except (OSError, TypeError):
+            return ""
+
+    md_text = read(res["md"])
+    csv_text = read(res["csv"])
+    d1, d2 = st.columns(2)
+    with d1:
+        st.download_button("Download AI packet (.md)", md_text or "no report",
+                           file_name=os.path.basename(res["md"]),
+                           mime="text/markdown", disabled=not md_text,
+                           key=f"{key_prefix}_hilega_md")
+        st.caption("Attach this file in the chat for the deeper buy/sell analysis.")
+    with d2:
+        st.download_button("Download results (.csv)", csv_text or "no csv",
+                           file_name=os.path.basename(res["csv"]),
+                           mime="text/csv", disabled=not csv_text,
+                           key=f"{key_prefix}_hilega_csv")
+        st.caption("Every match, with levels, DMA, valuation and earnings countdown.")
+
+    with st.expander("Preview the AI packet"):
+        st.markdown(md_text or "no report")
 
 
 # ==========================================
@@ -656,4 +774,39 @@ elif selected_script == "NIFTY / BANKNIFTY Intraday":
     if nbnf_mod is None:
         st.error("⚠️ Could not load `Sl_India_NiftyBNF.py`. Please make sure the file exists in the current working directory.")
     else:
-        nbnf_mod.render()
+        # the module exposes render_streamlit(); older copies used render()
+        render_fn = (getattr(nbnf_mod, "render_streamlit", None)
+                     or getattr(nbnf_mod, "render", None))
+        if render_fn is None:
+            st.error("`Sl_India_NiftyBNF.py` loaded but has no render_streamlit() or "
+                     "render() function — update the file.")
+        else:
+            render_fn()
+
+# --- SCRIPT 12: INDIA HILEGA-MILEGA + LEVELS ---
+elif selected_script == "India Hilega-Milega + Levels":
+    st.subheader("🇮🇳 Hilega-Milega buy screen + unbroken volume levels (NIFTY 500)")
+    try:
+        hilega_in = importlib.import_module("nifty500_hilega_milega_screener")
+    except Exception:
+        hilega_in = load_module_from_file("nifty500_hilega_milega_screener",
+                                          "nifty500_hilega_milega_screener.py")
+    if hilega_in is None:
+        st.error("⚠️ Could not load `nifty500_hilega_milega_screener.py`. Keep it in the same "
+                 "folder as app.py.")
+    else:
+        render_hilega_scan(hilega_in, "NIFTY 500", "india")
+
+# --- SCRIPT 13: US HILEGA-MILEGA + LEVELS ---
+elif selected_script == "US Hilega-Milega + Levels":
+    st.subheader("🇺🇸 Hilega-Milega buy screen + unbroken volume levels (S&P 500)")
+    try:
+        hilega_us = importlib.import_module("sp500_hilega_milega_screener")
+    except Exception:
+        hilega_us = load_module_from_file("sp500_hilega_milega_screener",
+                                          "sp500_hilega_milega_screener.py")
+    if hilega_us is None:
+        st.error("⚠️ Could not load `sp500_hilega_milega_screener.py`. Keep it in the same "
+                 "folder as app.py.")
+    else:
+        render_hilega_scan(hilega_us, "S&P 500", "us")
